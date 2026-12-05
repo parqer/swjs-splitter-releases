@@ -76,6 +76,11 @@ tick it for an NJ+ run.
   Kobolorr End) fire when you quit out. Tick this to split when the relog finishes loading
   instead.
 
+## License
+
+MIT: see [LICENSE](LICENSE). Anyone may use, change, fork and host the script, keeping the
+copyright notice.
+
 ## Credits
 
 Thanks to **Xero**: his Jedi: Survivor load remover and auto-splitter
