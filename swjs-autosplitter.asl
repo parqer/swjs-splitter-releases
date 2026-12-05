@@ -1,6 +1,7 @@
 // swjs-splitter: LiveSplit auto-splitter for Star Wars Jedi: Survivor (PC, Steam)
 // https://github.com/parqer/swjs-splitter-releases
-// Version: 1.0.1
+// Version: 1.0.2
+// License: MIT (LICENSE in https://github.com/parqer/swjs-splitter-releases)
 //
 // READ-ONLY. This script must never write to the game's memory: no WriteBytes,
 // WriteValue, AllocateMemory, FreeMemory, Suspend/Resume or code patching.
