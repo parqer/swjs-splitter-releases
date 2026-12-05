@@ -1,6 +1,6 @@
 // swjs-splitter: LiveSplit auto-splitter for Star Wars Jedi: Survivor (PC, Steam)
 // https://github.com/parqer/swjs-splitter-releases
-// Version: 1.0.0
+// Version: 1.0.1
 //
 // READ-ONLY. This script must never write to the game's memory: no WriteBytes,
 // WriteValue, AllocateMemory, FreeMemory, Suspend/Resume or code patching.
@@ -106,7 +106,7 @@ startup
             "kob_southern_reach -kob_botw kob_early_tanalorr -kob_koob kob_rehab_tower -kob_rehab_tower_quitout -kob_kobolorr_start kob_kobolorr_end " +
             "-tan_bode_start -tan_bode_phase1 -tan_bode_phase2 -tan_bode_phase3 end_bode_gg" },
         new string[] { "netr", "No Early Tanalorr - Restricted (NJ and NJ+; NJ+-only splits are marked (NJ+)). Planet exits (Koboh 1, Jedha, Nova Garon, Koboh 2) come from Options: All planet travels.", "0",
-            "cor_tinbin -cor_saber -cor_skills cor_early_bode cor_focus -cor_slow cor_slow_deathwarp -cor_k405 cor_cable -cor_yacht_skip -cor_ninth_sister_skip -cor_lamp_jump -cor_mantis -kob_botw " +
+            "cor_tinbin -cor_saber -cor_tutorial_combat -cor_skills cor_early_bode cor_focus -cor_slow cor_slow_deathwarp -cor_k405 cor_cable -cor_yacht_skip -cor_ninth_sister_skip -cor_lamp_jump -cor_mantis -kob_botw " +
             "-kob_relter_start kob_relter -kob_fake_tanalorr_start -kob_fake_tanalorr_end -kob_dagan1 -kob_nekko_tame_start kob_nekko_tame -kob_mantis_flyby -kob_foothill_falls -kob_mountain_ascent -kob_fogged_expanse kob_imperial_post -kob_observatory " +
             "-kob_dagan3_start -kob_dagan3_phase1 -kob_dagan3_phase2 kob_dagan3 -kob_viscid_bog -kob_lucrehulk_core kob_lucrehulk kob_lift_slam " +
             "jed_archive jed_intended_cere jed_siege -jed_vader_start -jed_vader_phase1 -jed_vader_phase2 jed_vader nov_dark_side_slow -nov_hangar_start -nov_hangar_end kob_tanalorr -kob_nekko_warp2 " +
@@ -376,6 +376,9 @@ init
     vars.ReadLevelPtrs = ReadLevelPtrs;
 
     // Level names from the raw array: each Level's outer object (+0x20) is named after its map.
+    // Names are cached by name index (a name index's text never changes), so each level costs
+    // two small reads instead of five.
+    var levelNameCache = new Dictionary<int, string>();
     Func<byte[], List<string>> NamesFromPtrs = raw =>
     {
         var levelNames = new List<string>();
@@ -383,7 +386,18 @@ init
         {
             IntPtr lvl = (IntPtr)BitConverter.ToInt64(raw, i);
             if (lvl == IntPtr.Zero) continue;
-            levelNames.Add(ObjName(game.ReadPointer(lvl + 0x20)) ?? "<unreadable>");
+            IntPtr outer = game.ReadPointer(lvl + 0x20);
+            string lvlName = null;
+            if (outer != IntPtr.Zero)
+            {
+                int nameIdx = game.ReadValue<int>(outer + 0x18);
+                if (!levelNameCache.TryGetValue(nameIdx, out lvlName))
+                {
+                    lvlName = NameFromPool(namePool, nameIdx);
+                    if (lvlName != null) levelNameCache[nameIdx] = lvlName;
+                }
+            }
+            levelNames.Add(lvlName ?? "<unreadable>");
         }
         levelNames.Sort();
         return levelNames;
@@ -473,7 +487,8 @@ init
     //   { HashSet<string> cutscene names, boss meters, boss bars, skill widgets, UI_ROOT_C, player controller, pop-ups, player state }
     // holder[11] = long player state (BP_SwPlayerState_C; owned upgrades, see vars.TagSplits)
     // holder[12] = long[] raptor AI controllers (AI_CON_Mount_Raptor_C). See vars.MountSplits.
-    var holder = new object[] { new long[0], new long[0], new Dictionary<long, string>(), 0L, 0L, new long[0], new long[0], 0L, false, 0, null, 0L, new long[0] };
+    // holder[13] = bool: the timer is running (set by update). The scan pauses while it isn't.
+    var holder = new object[] { new long[0], new long[0], new Dictionary<long, string>(), 0L, 0L, new long[0], new long[0], 0L, false, 0, null, 0L, new long[0], false };
     vars.Holder = holder;
     vars.ClassName = ClassName;
     vars.NameOf = (Func<int, string>)(nameIdx => NameFromPool(namePool, nameIdx));
@@ -487,7 +502,16 @@ init
     vars.LastSitBit = -1;   // PC+0x570 bit 0x10
     vars.CutLast = new Dictionary<long, byte>();
     vars.BossLast = new Dictionary<long, byte>();
-    vars.MountLast = new Dictionary<string, byte>();  // "<AI controller>:<offset>" -> last byte
+    // Nekko rows parsed once: { offset, from byte, to byte }; last byte per AI controller, per row.
+    var mountParsed = new List<int[]>();
+    var mountLastRows = new List<Dictionary<long, byte>>();
+    foreach (string[] mr in (string[][])vars.MountSplits)
+    {
+        mountParsed.Add(new int[] { Convert.ToInt32(mr[1], 16), int.Parse(mr[2]), int.Parse(mr[3]) });
+        mountLastRows.Add(new Dictionary<long, byte>());
+    }
+    vars.MountParsed = mountParsed.ToArray();
+    vars.MountLastRows = mountLastRows.ToArray();
     vars.MountTamed = 0L;                             // AI controller of this run's first tame (0 = none yet)
     vars.BarLast = new Dictionary<long, float>();   // boss bar -> last +0x338 value
     vars.SkillBase = new HashSet<long>();           // skill-bought widgets already alive when the menu opened
@@ -543,6 +567,10 @@ init
                     // What the ticked splits need (holder[10], set by update). Nothing yet = wait.
                     object[] need = holder[10] as object[];
                     if (need == null) { cts.Token.WaitHandle.WaitOne(200); continue; }
+                    // Timer not running: pause (splits only fire while it runs). The first pass
+                    // still runs, so the cache is warm and the timer's start isn't held up by a
+                    // full read of every object. Checked every 200 ms, so it resumes quickly.
+                    if (!(bool)holder[13] && pass > 0) { cts.Token.WaitHandle.WaitOne(200); continue; }
                     var needCuts = (HashSet<string>)need[0];
                     bool needMeters = (bool)need[1], needBars = (bool)need[2], needSkills = (bool)need[3];
                     bool needRoot = (bool)need[4], needPc = (bool)need[5], needStamp = (bool)need[6], needPs = (bool)need[7];
@@ -784,8 +812,14 @@ update
             if (Enabled(row[0])) nStamp = true;
         foreach (string[] row in (string[][])vars.TagSplits)
             if (Enabled(row[0])) nPs = true;
+        // Nekko Tame: track the Relter taming outro; look for Nekkos only once it stopped this
+        // run, and only until every ticked Nekko Tame split has fired (developer, 2026-12-02).
         foreach (string[] row in (string[][])vars.MountSplits)
-            if (Enabled(row[0])) nMount = true;
+            if (Enabled(row[0]))
+            {
+                nCuts.Add("COW_BeastTameOutro_Master");
+                if (cutSeen.Contains("stop:COW_BeastTameOutro_Master") && !done.Contains(row[0])) nMount = true;
+            }
         // Meditation: SIT = player controller flag; LEAVE = the menu (in UI_ROOT_C's screens).
         foreach (string[] row in (string[][])vars.MedSplits)
             if (Enabled(row[0])) { if (settings["opt_med_leave"]) nRoot = true; else nPc = true; }
@@ -797,8 +831,24 @@ update
         // All planet travels: leaving Coruscant = the takeoff cutscene.
         if (settings["opt_all_travels"]) nCuts.Add("COR_Takeoff_Master");
         hold[10] = new object[] { nCuts, nMeters, nBars, nSkills, nRoot, nPc, nStamp, nPs, nMount };
+
+        // Forget objects the scan no longer finds, so these tables don't grow all session and a
+        // new object at a reused address starts fresh (its first read only records the value).
+        var liveCuts = new HashSet<long>((long[])hold[1]);
+        var liveMeters = new HashSet<long>((long[])hold[0]);
+        var liveBars = new HashSet<long>((long[])hold[5]);
+        var liveAis = new HashSet<long>((long[])hold[12]);
+        Dictionary<long, byte> pruneCut = vars.CutLast, pruneBoss = vars.BossLast;
+        Dictionary<long, float> pruneBar = vars.BarLast;
+        foreach (long k in pruneCut.Keys.Where(k => !liveCuts.Contains(k)).ToList()) pruneCut.Remove(k);
+        foreach (long k in pruneBoss.Keys.Where(k => !liveMeters.Contains(k)).ToList()) pruneBoss.Remove(k);
+        foreach (long k in pruneBar.Keys.Where(k => !liveBars.Contains(k)).ToList()) pruneBar.Remove(k);
+        foreach (Dictionary<long, byte> pruneMount in (Dictionary<long, byte>[])vars.MountLastRows)
+            foreach (long k in pruneMount.Keys.Where(k => !liveAis.Contains(k)).ToList()) pruneMount.Remove(k);
     }
     vars.NeedTick = (int)vars.NeedTick - 1;
+    // The background scan only runs while the timer runs (release script only; see init).
+    hold[13] = running;
 
     // BOSS KILLS (vars.BossSplits): the live boss meter's state byte at +0x188 goes 1 -> 2 when
     // the bar starts draining at the killing blow.
@@ -823,28 +873,36 @@ update
     }
 
     // NEKKO TAME (vars.MountSplits): a byte on a Nekko's AI controller changes. The first read
-    // of each controller only records its value. The first start-byte flip of the run picks the
-    // tamed Nekko; only that controller's bytes fire.
-    Dictionary<string, byte> mountLast = vars.MountLast;
+    // of each controller only records its value. Only Nekkos after the Relter tame count
+    // (developer, 2026-12-02: you pass many Nekkos before you can tame one): nothing is read
+    // until the Relter taming outro has stopped this run. Then the first start-byte flip picks
+    // the tamed Nekko, and only that controller's bytes fire. Once every ticked Nekko Tame
+    // split has fired, nothing is read again this run (developer, 2026-12-02).
     string[][] mountRows = vars.MountSplits;
-    foreach (long aiObj in (long[])hold[12])
+    int[][] mountP = vars.MountParsed;
+    Dictionary<long, byte>[] mountLastRows = vars.MountLastRows;
+    if (cutSeen.Contains("stop:COW_BeastTameOutro_Master")
+        && mountRows.Any(mr => Enabled(mr[0]) && !done.Contains(mr[0])))
     {
-        foreach (string[] mts in mountRows)
+        foreach (long aiObj in (long[])hold[12])
         {
-            byte[] mbt = game.ReadBytes((IntPtr)(aiObj + Convert.ToInt32(mts[1], 16)), 1);
-            if (mbt == null) continue;
-            string mkey = aiObj.ToString("X") + ":" + mts[1];
-            byte mprev;
-            bool mseen = mountLast.TryGetValue(mkey, out mprev);
-            mountLast[mkey] = mbt[0];
-            if (!mseen || mprev == mbt[0] || !running) continue;
-            if (mprev != byte.Parse(mts[2]) || mbt[0] != byte.Parse(mts[3])) continue;
-            if (!curLevels.Contains("COW_World")) continue;
-            if ((long)vars.MountTamed == 0L && mts == mountRows[0]) vars.MountTamed = aiObj;
-            if ((long)vars.MountTamed != aiObj) continue;
-            if (!Enabled(mts[0]) || done.Contains(mts[0])) continue;
-            done.Add(mts[0]);
-            vars.SplitNow = true;
+            for (int mi = 0; mi < mountRows.Length; mi++)
+            {
+                byte[] mbt = game.ReadBytes((IntPtr)(aiObj + mountP[mi][0]), 1);
+                if (mbt == null) continue;
+                Dictionary<long, byte> mountLast = mountLastRows[mi];
+                byte mprev;
+                bool mseen = mountLast.TryGetValue(aiObj, out mprev);
+                mountLast[aiObj] = mbt[0];
+                if (!mseen || mprev == mbt[0] || !running) continue;
+                if (mprev != mountP[mi][1] || mbt[0] != mountP[mi][2]) continue;
+                if (!curLevels.Contains("COW_World")) continue;
+                if ((long)vars.MountTamed == 0L && mi == 0) vars.MountTamed = aiObj;
+                if ((long)vars.MountTamed != aiObj) continue;
+                if (!Enabled(mountRows[mi][0]) || done.Contains(mountRows[mi][0])) continue;
+                done.Add(mountRows[mi][0]);
+                vars.SplitNow = true;
+            }
         }
     }
 
